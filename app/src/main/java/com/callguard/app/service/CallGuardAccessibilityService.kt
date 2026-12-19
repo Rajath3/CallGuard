@@ -101,11 +101,15 @@ class CallGuardAccessibilityService : AccessibilityService() {
         if (now - lastShadeDismissElapsedMs < SHADE_DISMISS_THROTTLE_MS) return
         lastShadeDismissElapsedMs = now
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
-        } else {
-            @Suppress("DEPRECATION")
-            sendBroadcast(Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS))
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+            } else {
+                @Suppress("DEPRECATION")
+                sendBroadcast(Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS))
+            }
+        } catch (_: Exception) {
+            // Ignore if service is disconnecting
         }
     }
 

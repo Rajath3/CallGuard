@@ -291,6 +291,19 @@ class OverlayController(
             lockShieldView = shield
             lockShieldWindowManager = targetWindowManager
         } catch (_: Exception) {
+            // If TYPE_ACCESSIBILITY_OVERLAY failed (e.g. service unbinding), fall back
+            // gracefully to TYPE_APPLICATION_OVERLAY when overlay permission is granted.
+            if (windowType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY && canDrawOverlays()) {
+                params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                try {
+                    windowManager.addView(shield, params)
+                    lockShieldView = shield
+                    lockShieldWindowManager = windowManager
+                    return
+                } catch (_: Exception) {
+                    // Fall through to cleanup
+                }
+            }
             lockShieldView = null
             lockShieldWindowManager = null
         }
