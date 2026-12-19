@@ -61,6 +61,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.callguard.app.service.CallGuardAccessibilityService
 import com.callguard.app.service.CallGuardService
 import com.callguard.app.state.CallGuardState
 
@@ -72,7 +73,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             CallGuardTheme {
                 CallGuardScreen(
-                    onRequestOverlayPermission = { openOverlayPermissionSettings() }
+                    onRequestOverlayPermission = { openOverlayPermissionSettings() },
+                    onOpenAccessibilitySettings = { openAccessibilitySettings() }
                 )
             }
         }
@@ -84,6 +86,14 @@ class MainActivity : ComponentActivity() {
             Uri.parse("package:$packageName")
         )
         startActivity(intent)
+    }
+
+    private fun openAccessibilitySettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (_: Exception) {
+            startActivity(Intent(Settings.ACTION_SETTINGS))
+        }
     }
 }
 
@@ -112,7 +122,8 @@ private fun CallGuardTheme(content: @Composable () -> Unit) {
 
 @Composable
 private fun CallGuardScreen(
-    onRequestOverlayPermission: () -> Unit
+    onRequestOverlayPermission: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -120,6 +131,9 @@ private fun CallGuardScreen(
 
     var hasOverlayPermission by remember {
         mutableStateOf(Settings.canDrawOverlays(context))
+    }
+    var isStrictLockActive by remember {
+        mutableStateOf(CallGuardAccessibilityService.instance != null)
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -131,11 +145,13 @@ private fun CallGuardScreen(
         }
     }
 
-    // Refresh overlay permission whenever user returns from Android Settings
+    // Refresh overlay & accessibility permissions whenever user returns from Android Settings
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission = Settings.canDrawOverlays(context)
+                isStrictLockActive = CallGuardAccessibilityService.instance != null
+                CallGuardState.setStrictLockEnabled(isStrictLockActive)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -286,6 +302,62 @@ private fun CallGuardScreen(
                             }
                         }
                     )
+                }
+            }
+
+            // Strict Lock (Accessibility) Card
+            val strictEnabled = guardState.isStrictLockEnabled || isStrictLockActive
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surface
+                ),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Strict Lock (Recommended)",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (strictEnabled) "Active" else "Off",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (strictEnabled) {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                    Text(
+                        text = if (strictEnabled) {
+                            "Stays locked after pressing Power button, collapses the notification shade, and blocks Home & Recents keys."
+                        } else {
+                            "Enable CallGuard Strict Lock in Accessibility Settings to keep the lock active after pressing the Power button and block the notification bar, Home, and Recents buttons. Cannot read screen content."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (!strictEnabled) {
+                        OutlinedButton(
+                            onClick = onOpenAccessibilitySettings,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Enable in Accessibility Settings")
+                        }
+                    }
                 }
             }
 

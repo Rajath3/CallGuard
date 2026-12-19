@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.os.Build
@@ -14,6 +16,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.callguard.app.MainActivity
 import com.callguard.app.R
 import com.callguard.app.overlay.OverlayController
@@ -34,6 +37,46 @@ class CallGuardService : Service() {
     private var isMonitoringCalls = false
     private var dismissedForCurrentCall = false
     private var lockedDuringActiveCall = false
+    private var screenReceiverRegistered = false
+
+    private val pendingCallEndRunnable = Runnable {
+        // Re-verify audio mode after debounce window before auto-unlocking
+        if (!isCallAudioMode(audioManager.mode)) {
+            dismissedForCurrentCall = false
+            overlayController.hideFloatingLockButton()
+            CallGuardState.setFloatingButtonVisible(false)
+            if (lockedDuringActiveCall && overlayController.isLocked) {
+                unlockScreen()
+            }
+            updateNotification()
+        }
+    }
+
+    private val reassertOverlayRunnable = Runnable {
+        if (overlayController.isLocked) {
+            overlayController.reassertTouchLockOverlay()
+        }
+    }
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_USER_PRESENT -> {
+                    if (overlayController.isLocked) {
+                        // Re-assert immediately and again shortly after, once the
+                        // Phone/WhatsApp SHOW_WHEN_LOCKED call UI finishes resuming.
+                        overlayController.reassertTouchLockOverlay()
+                        mainHandler.removeCallbacks(reassertOverlayRunnable)
+                        mainHandler.postDelayed(reassertOverlayRunnable, SCREEN_WAKE_REASSERT_DELAY_MS)
+                    } else if (isMonitoringCalls && isCallAudioMode(audioManager.mode) && !dismissedForCurrentCall) {
+                        overlayController.showFloatingLockButton()
+                        CallGuardState.setFloatingButtonVisible(overlayController.isFloatingVisible)
+                    }
+                }
+            }
+        }
+    }
 
     private val legacyPollRunnable = object : Runnable {
         override fun run() {
@@ -69,6 +112,33 @@ class CallGuardService : Service() {
             }
         )
         createNotificationChannel()
+        registerScreenStateReceiver()
+    }
+
+    private fun registerScreenStateReceiver() {
+        if (screenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            screenStateReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        screenReceiverRegistered = true
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        if (!screenReceiverRegistered) return
+        screenReceiverRegistered = false
+        try {
+            unregisterReceiver(screenStateReceiver)
+        } catch (_: IllegalArgumentException) {
+            // Already unregistered
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -134,6 +204,7 @@ class CallGuardService : Service() {
         CallGuardState.setCallActive(inCall)
 
         if (inCall) {
+            mainHandler.removeCallbacks(pendingCallEndRunnable)
             if (!wasInCall) {
                 dismissedForCurrentCall = false
             }
@@ -142,20 +213,23 @@ class CallGuardService : Service() {
                 CallGuardState.setFloatingButtonVisible(overlayController.isFloatingVisible)
             }
         } else {
-            // Call ended: auto-hide floating pill and auto-unlock if locked during a call
-            dismissedForCurrentCall = false
-            overlayController.hideFloatingLockButton()
-            CallGuardState.setFloatingButtonVisible(false)
-
+            // Debounce call-end auto-unlock so brief audio-mode blips (e.g. pressing the
+            // Power button or toggling video/Bluetooth) don't unexpectedly unlock the screen.
+            mainHandler.removeCallbacks(pendingCallEndRunnable)
             if (lockedDuringActiveCall && overlayController.isLocked) {
-                unlockScreen()
+                mainHandler.postDelayed(pendingCallEndRunnable, CALL_END_DEBOUNCE_MS)
+            } else {
+                dismissedForCurrentCall = false
+                overlayController.hideFloatingLockButton()
+                CallGuardState.setFloatingButtonVisible(false)
             }
         }
         updateNotification()
     }
 
     private fun lockScreen(fromActiveCall: Boolean) {
-        if (!overlayController.canDrawOverlays()) return
+        if (!overlayController.canShowLockOverlay()) return
+        mainHandler.removeCallbacks(pendingCallEndRunnable)
         lockedDuringActiveCall = fromActiveCall
         overlayController.showTouchLockOverlay()
         CallGuardState.setFloatingButtonVisible(false)
@@ -164,6 +238,8 @@ class CallGuardService : Service() {
     }
 
     private fun unlockScreen() {
+        mainHandler.removeCallbacks(pendingCallEndRunnable)
+        mainHandler.removeCallbacks(reassertOverlayRunnable)
         lockedDuringActiveCall = false
         overlayController.hideTouchLockOverlay()
         CallGuardState.setScreenLocked(false)
@@ -245,6 +321,9 @@ class CallGuardService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(pendingCallEndRunnable)
+        mainHandler.removeCallbacks(reassertOverlayRunnable)
+        unregisterScreenStateReceiver()
         detachAudioListener()
         overlayController.removeAll()
         CallGuardState.reset()
@@ -262,6 +341,8 @@ class CallGuardService : Service() {
         private const val CHANNEL_ID = "callguard_status_channel"
         private const val NOTIFICATION_ID = 1001
         private const val LEGACY_POLL_INTERVAL_MS = 1500L
+        private const val CALL_END_DEBOUNCE_MS = 2500L
+        private const val SCREEN_WAKE_REASSERT_DELAY_MS = 400L
 
         fun startMonitoring(context: Context) {
             val intent = Intent(context, CallGuardService::class.java).apply {

@@ -19,6 +19,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.callguard.app.service.CallGuardAccessibilityService
 import kotlin.math.abs
 
 /**
@@ -37,6 +38,7 @@ class OverlayController(
 
     private var floatingView: View? = null
     private var lockShieldView: View? = null
+    private var lockShieldWindowManager: WindowManager? = null
 
     val isLocked: Boolean
         get() = lockShieldView != null
@@ -45,6 +47,9 @@ class OverlayController(
         get() = floatingView != null
 
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(context)
+
+    fun canShowLockOverlay(): Boolean =
+        CallGuardAccessibilityService.instance != null || canDrawOverlays()
 
     @SuppressLint("ClickableViewAccessibility")
     fun showFloatingLockButton() {
@@ -166,18 +171,59 @@ class OverlayController(
 
     @SuppressLint("ClickableViewAccessibility")
     fun showTouchLockOverlay() {
-        if (!canDrawOverlays() || lockShieldView != null) return
+        if (!canShowLockOverlay() || lockShieldView != null) return
 
         // Hide the floating trigger pill while locked
         hideFloatingLockButton()
 
-        val shield = object : FrameLayout(context) {
+        // Prefer TYPE_ACCESSIBILITY_OVERLAY when Strict Lock is enabled:
+        // it draws above Keyguard/lock-screen call UI after Power button press
+        // and covers system bar regions more reliably than TYPE_APPLICATION_OVERLAY.
+        val accessibilityService = CallGuardAccessibilityService.instance
+        val shieldContext: Context = accessibilityService ?: context
+        val targetWindowManager =
+            shieldContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val windowType = if (accessibilityService != null) {
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        }
+
+        val shield = object : FrameLayout(shieldContext) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                // Block Back button / Back gesture while locked; let Volume keys work normally
-                if (event.keyCode == KeyEvent.KEYCODE_BACK) {
-                    return true
+                // Block navigation & assistant keys while locked; let Volume/Power keys work
+                return when (event.keyCode) {
+                    KeyEvent.KEYCODE_BACK,
+                    KeyEvent.KEYCODE_HOME,
+                    KeyEvent.KEYCODE_APP_SWITCH,
+                    KeyEvent.KEYCODE_MENU,
+                    KeyEvent.KEYCODE_ASSIST,
+                    KeyEvent.KEYCODE_VOICE_ASSIST,
+                    KeyEvent.KEYCODE_SEARCH -> true
+                    else -> super.dispatchKeyEvent(event)
                 }
-                return super.dispatchKeyEvent(event)
+            }
+
+            override fun onAttachedToWindow() {
+                super.onAttachedToWindow()
+                requestFocus()
+                applyImmersiveSticky(this)
+            }
+
+            override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                super.onWindowFocusChanged(hasWindowFocus)
+                if (hasWindowFocus) {
+                    applyImmersiveSticky(this)
+                } else if (lockShieldView === this) {
+                    // Notification shade or system UI stole focus; collapse shade & reclaim focus
+                    CallGuardAccessibilityService.instance?.dismissNotificationShade()
+                    postDelayed({
+                        if (lockShieldView === this && isAttachedToWindow) {
+                            requestFocus()
+                            applyImmersiveSticky(this)
+                        }
+                    }, 150L)
+                }
             }
         }.apply {
             setBackgroundColor(Color.TRANSPARENT)
@@ -186,11 +232,15 @@ class OverlayController(
             isFocusableInTouchMode = true
             // Absorb all taps and swipes across the entire call screen
             setOnTouchListener { _, _ -> true }
+            setOnApplyWindowInsetsListener { v, insets ->
+                applyImmersiveSticky(v)
+                insets
+            }
         }
 
         val badgeSizePx = (52 * density).toInt()
         val unlockBadge = HoldToUnlockView(
-            context = context,
+            context = shieldContext,
             holdDurationMs = 3000L,
             onUnlocked = {
                 hideTouchLockOverlay()
@@ -206,37 +256,67 @@ class OverlayController(
         shield.addView(unlockBadge, badgeParams)
 
         // Focusable overlay (no FLAG_NOT_FOCUSABLE) so we can hide system bars in
-        // immersive sticky mode and intercept Back button presses.
+        // immersive sticky mode and intercept Back/navigation key presses.
         @Suppress("DEPRECATION")
         val legacyFullscreenFlag = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             WindowManager.LayoutParams.FLAG_FULLSCREEN
         } else {
             0
         }
+        @Suppress("DEPRECATION")
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            windowType,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
                 legacyFullscreenFlag,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // Critical on Android 11+: do not inset below status bar or above nav bar
+                fitInsetsTypes = 0
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
 
         try {
-            windowManager.addView(shield, params)
-            shield.requestFocus()
-            applyImmersiveSticky(shield)
+            targetWindowManager.addView(shield, params)
             lockShieldView = shield
+            lockShieldWindowManager = targetWindowManager
         } catch (_: Exception) {
+            // If TYPE_ACCESSIBILITY_OVERLAY failed (e.g. service unbinding), fall back
+            // gracefully to TYPE_APPLICATION_OVERLAY when overlay permission is granted.
+            if (windowType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY && canDrawOverlays()) {
+                params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                try {
+                    windowManager.addView(shield, params)
+                    lockShieldView = shield
+                    lockShieldWindowManager = windowManager
+                    return
+                } catch (_: Exception) {
+                    // Fall through to cleanup
+                }
+            }
             lockShieldView = null
+            lockShieldWindowManager = null
         }
+    }
+
+    /**
+     * Re-asserts the touch lock overlay at the top of the window stack (e.g. after
+     * pressing Power off -> Power on during a call) and re-applies immersive mode.
+     */
+    fun reassertTouchLockOverlay() {
+        if (lockShieldView == null) return
+        hideTouchLockOverlay()
+        showTouchLockOverlay()
     }
 
     @Suppress("DEPRECATION")
@@ -261,9 +341,11 @@ class OverlayController(
 
     fun hideTouchLockOverlay() {
         val view = lockShieldView ?: return
+        val wm = lockShieldWindowManager ?: windowManager
         lockShieldView = null
+        lockShieldWindowManager = null
         try {
-            windowManager.removeView(view)
+            wm.removeView(view)
         } catch (_: IllegalArgumentException) {
             // Already removed
         }

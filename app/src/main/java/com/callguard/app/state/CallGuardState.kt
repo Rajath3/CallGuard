@@ -9,7 +9,8 @@ data class CallGuardUiState(
     val isMonitoring: Boolean = false,
     val isCallActive: Boolean = false,
     val isScreenLocked: Boolean = false,
-    val isFloatingButtonVisible: Boolean = false
+    val isFloatingButtonVisible: Boolean = false,
+    val isStrictLockEnabled: Boolean = false
 )
 
 /**
@@ -35,7 +36,13 @@ object CallGuardState {
         _state.update { it.copy(isFloatingButtonVisible = visible) }
     }
 
+    fun setStrictLockEnabled(enabled: Boolean) {
+        _state.update { it.copy(isStrictLockEnabled = enabled) }
+    }
+
     fun reset() {
-        _state.value = CallGuardUiState()
+        _state.update { current ->
+            CallGuardUiState(isStrictLockEnabled = current.isStrictLockEnabled)
+        }
     }
 }
