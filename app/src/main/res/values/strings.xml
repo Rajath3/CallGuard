@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">CallGuard</string>
+    <string name="tile_label">Lock Call</string>
+</resources>
